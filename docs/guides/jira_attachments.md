@@ -3,7 +3,7 @@
 Install the optional Jira client before using these commands:
 
 ```bash
-pip install "esp-test-utils[jira]"
+pip install "esp-test-utils[release]"
 ```
 
 `esp-jira-att` resolves credentials in this order:

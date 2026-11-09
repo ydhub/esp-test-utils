@@ -87,7 +87,7 @@ def get_jira_class() -> t.Any:
     try:
         from jira import JIRA
     except ImportError as error:
-        raise ImportError('Install Jira support with: pip install "esp-test-utils[jira]"') from error
+        raise ImportError('Install Jira support with: pip install "esp-test-utils[release]"') from error
     return JIRA
 
 

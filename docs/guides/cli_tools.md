@@ -149,7 +149,7 @@ Checks that the current environment satisfies the given requirements file.
 
 ## `esp-jira-att`
 
-Install `esp-test-utils[jira]` first, then use:
+Install `esp-test-utils[release]` first, then use:
 
 ```bash
 esp-jira-att upload TEST-123 ./test.log
