@@ -30,7 +30,9 @@ quickstart
 guides/dut
 guides/data_monitor
 guides/multimeter
+guides/joulescope
 guides/dps
+guides/mux_board
 guides/xunit_report
 guides/firmware_packages
 guides/http_helper
