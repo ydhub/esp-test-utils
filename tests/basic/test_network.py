@@ -106,6 +106,18 @@ def test_mac_offset() -> None:
 def test_nic_lo_init() -> None:
     lo = Nic('lo')
     assert lo.iface == 'lo'
+    assert lo.check is True
+
+
+def test_nic_check_follows_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv('IGNORE_NIC_OPERATION_FAILURE', raising=False)
+    assert Nic('lo').check is True
+    monkeypatch.setenv('IGNORE_NIC_OPERATION_FAILURE', '1')
+    assert Nic('lo').check is False
+    monkeypatch.setenv('IGNORE_NIC_OPERATION_FAILURE', 'true')
+    assert Nic('lo').check is False
+    monkeypatch.setenv('IGNORE_NIC_OPERATION_FAILURE', '0')
+    assert Nic('lo').check is True
 
 
 if __name__ == '__main__':
