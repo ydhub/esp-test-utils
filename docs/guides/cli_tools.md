@@ -19,6 +19,7 @@ lab automation. Run any of them with `-h`/`--help` for the full option list.
 | `esp-fetch-repo` | Fetch/clone a git repository to a local path.                      |
 | `esp-pipcheck`   | Check installed packages against a requirements file.              |
 | `esp-jira-att`   | List, upload, and download Jira issue attachments (Jira extra).    |
+| `esp-artifact`   | Upload CI xUnit reports. Other artifact kinds are reserved.        |
 
 ## `esp-listports`
 
@@ -158,3 +159,32 @@ esp-jira-att download TEST-123 --dest ./artifacts
 ```
 
 See {doc}`jira_attachments` for authentication configuration and all options.
+
+## `esp-artifact`
+
+`--profile` defaults to `ci`, which matches the idf-ci layout in the
+`idf-artifacts` bucket. Other profiles may be added later.
+
+Objects are stored at
+`{CI_PROJECT_PATH}/{PIPELINE_COMMIT_SHA}/<filename>`. `CI_COMMIT_SHA` is used
+when `PIPELINE_COMMIT_SHA` is empty. xUnit reports are uploaded as
+`XUNIT_RESULT_{CI_JOB_ID}.xml`. Every `build_summary*.xml` keeps its filename,
+for example `build_summary_107586842.xml`. Several xUnit reports under
+`--log-dir` are merged into one file before upload; repeating the command
+rewrites that same file.
+
+The endpoint and credentials use AWS CLI-compatible names:
+`AWS_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`. An AWS
+credentials INI file can be passed with `--secret-file` or selected with
+`AWS_SHARED_CREDENTIALS_FILE`; `AWS_PROFILE` selects its profile. The legacy
+`IDF_S3_*` variables remain supported as fallbacks.
+
+```bash
+esp-artifact upload xunit --log-dir ./logs
+esp-artifact upload build-summary --log-dir ./logs
+esp-artifact download xunit --out XUNIT_RESULT.xml
+esp-artifact download build-summary --out build_summary.xml
+esp-artifact upload xunit --secret-file ~/.aws/credentials --log-dir ./logs
+```
+
+`test-bins` is accepted by the command line but is not implemented yet.
