@@ -235,6 +235,8 @@ def _add_status_element(testcase_elem: ET.Element, test_case: TestCaseResult) ->
 
 def _test_case_to_xml(test_case: TestCaseResult) -> ET.Element:
     attrs = {'name': test_case.name}
+    if test_case.known_issue:
+        attrs['is_ignored'] = '1'
     if test_case.classname:
         attrs['classname'] = test_case.classname
     if test_case.duration is not None:

@@ -1,3 +1,4 @@
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -52,6 +53,31 @@ def test_generate_xunit_xml_writes_result_detail_files_property() -> None:
     assert 'name="result_detail_files"' in xml_text
     assert 'result_details/test_tcp_tx.json' in xml_text
     assert 'name="performance"' not in xml_text
+
+
+def test_generate_xunit_xml_marks_known_issue_as_ignored() -> None:
+    suites = TestSuitesResult(
+        test_suites=[
+            TestSuiteResult(
+                name='suite',
+                test_cases=[
+                    TestCaseResult(
+                        name='known_failure',
+                        properties={'known_issue': 'JIRA-123'},
+                        status=TestCaseStatus.FAILED,
+                        message='known failure',
+                    )
+                ],
+            )
+        ]
+    )
+
+    xml_text = generate_xunit_xml(suites)
+
+    testcase = ET.fromstring(xml_text).find('.//testcase')
+    assert testcase is not None
+    assert testcase.get('name') == 'known_failure'
+    assert testcase.get('is_ignored') == '1'
 
 
 def test_parse_xunit_xml_returns_double_layer_result() -> None:

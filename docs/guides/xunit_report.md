@@ -51,6 +51,10 @@ properties are written by a later periodic or explicit flush, or when
 `end_case(result=False, ...)` records a failure via `add_failure` (no-op if
 the case is already ERROR); `add_skipped` marks it SKIPPED.
 
+Cases marked with `set_known_issue()` or a `known_issue` property are emitted
+with `is_ignored="1"` on the `<testcase>` element, while retaining their
+failure details.
+
 `begin_case` records `TestCaseResult.started_at` (ISO timestamp). On write it
 becomes the `<testcase timestamp="...">` attribute (not a case property).
 `parse_xunit_xml` maps that attribute back to `started_at`, and still accepts
