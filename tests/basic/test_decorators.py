@@ -2,6 +2,7 @@ import io
 import sys
 import threading
 import time
+import warnings
 from contextlib import redirect_stdout
 from typing import Any, Callable, List
 
@@ -135,11 +136,62 @@ def test_retry_delay_sequence(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_retry_delay_sequence_length_must_match_retries() -> None:
-    with pytest.raises(ValueError, match='max_retry - 1'):
+    with pytest.raises(ValueError, match='attempts - 1'):
 
         @retry(4, on_exception=(ValueError,), delay=[0.25, 0.75])
         def flaky() -> int:
             return 0
+
+
+def test_retry_attempts_keyword() -> None:
+    calls = {'n': 0}
+
+    @retry(attempts=4, on_exception=(ValueError,))
+    def flaky() -> int:
+        calls['n'] += 1
+        if calls['n'] < 4:
+            raise ValueError('nope')
+        return calls['n']
+
+    assert flaky() == 4
+    assert calls['n'] == 4
+
+
+def test_retry_max_retry_warns_and_overrides_attempts() -> None:
+    calls = {'n': 0}
+
+    with pytest.warns(DeprecationWarning, match='max_retry') as recorded:
+
+        @retry(attempts=2, max_retry=4, on_exception=(ValueError,))
+        def flaky() -> int:
+            calls['n'] += 1
+            if calls['n'] < 4:
+                raise ValueError('nope')
+            return calls['n']
+
+    assert recorded[0].filename == __file__
+    assert flaky() == 4
+    assert calls['n'] == 4
+
+
+def test_retry_max_retry_override_validates_delay() -> None:
+    with pytest.warns(DeprecationWarning):
+
+        @retry(attempts=2, max_retry=4, on_exception=(ValueError,), delay=[0.1, 0.2, 0.3])
+        def flaky() -> int:
+            return 0
+
+    with pytest.warns(DeprecationWarning):
+        with pytest.raises(ValueError, match='attempts - 1'):
+            retry(attempts=4, max_retry=2, delay=[0.1, 0.2, 0.3])
+
+
+def test_retry_attempts_keyword_does_not_warn() -> None:
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter('always')
+        retry(attempts=2)
+
+    assert not recorded
 
 
 @pytest.mark.parametrize('delay', ['0.2', b'\x01\x02', bytearray(b'\x01\x02'), None])
