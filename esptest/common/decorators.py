@@ -47,7 +47,7 @@ class _NotUsedException(UserWarning):
     pass
 
 
-def _check_retry_delay(delay: t.Union[float, t.Sequence[float]], max_retry: int) -> None:
+def _check_retry_delay(delay: t.Union[float, t.Sequence[float]], attempts: int) -> None:
     """Reject delays that are not a number or a sequence of numbers.
 
     ``str`` and ``bytes`` are sequences, but iterating them yields characters or
@@ -57,9 +57,9 @@ def _check_retry_delay(delay: t.Union[float, t.Sequence[float]], max_retry: int)
     if isinstance(delay, (str, bytes, bytearray)):
         raise TypeError(f'delay must be a number or a sequence of numbers, got {type(delay).__name__}')
     if isinstance(delay, t.Sequence):
-        expected = max_retry - 1
+        expected = attempts - 1
         if len(delay) != expected:
-            raise ValueError(f'delay sequence length must be max_retry - 1 ({expected}), got {len(delay)}')
+            raise ValueError(f'delay sequence length must be attempts - 1 ({expected}), got {len(delay)}')
         for item in delay:
             if not isinstance(item, (int, float)):
                 raise TypeError(f'delay sequence items must be numbers, got {type(item).__name__}')
@@ -69,14 +69,16 @@ def _check_retry_delay(delay: t.Union[float, t.Sequence[float]], max_retry: int)
 
 
 def retry(
-    max_retry: int = 3,
+    attempts: int = 3,
     on_result: t.Union[t.List[t.Any], t.Callable[[t.Any], bool]] = lambda x: False,
     on_exception: t.Tuple[t.Type[Exception], ...] = (_NotUsedException,),
     delay: t.Union[float, t.Sequence[float]] = 0,
+    *,
+    max_retry: t.Optional[int] = None,
 ) -> t.Callable[[GenericFunc], GenericFunc]:
     """Retry decorator
 
-    The decorated function is called at most ``max_retry`` times. A retry happens when:
+    The decorated function is called at most ``attempts`` times. A retry happens when:
     - The return value fails the ``on_result`` check (if configured), or
     - An exception matching ``on_exception`` is raised (if configured).
 
@@ -91,28 +93,38 @@ def retry(
     **delay** is the wait before the next attempt, in seconds. It is not applied before the first call
     or after the last attempt. It can be:
     - **number**: same wait before every retry.
-    - **sequence**: one wait per retry, in order. Length must be ``max_retry - 1``.
+    - **sequence**: one wait per retry, in order. Length must be ``attempts - 1``.
       Index 0 is the wait after the first failed attempt.
       ``str``, ``bytes``, and ``bytearray`` are not sequences of wait times.
 
     A delay of the wrong type raises ``TypeError``. A sequence whose length is not
-    ``max_retry - 1`` raises ``ValueError``.
+    ``attempts - 1`` raises ``ValueError``.
 
     Args:
-        max_retry: Maximum number of total calls. Defaults to 3.
+        attempts: Maximum number of total calls. Defaults to 3.
         on_result: Retry based on return value, see description above. Default: no retry on result.
         on_exception: Retry when one of these exceptions is raised. Default: no exception handled.
         delay: Delay before the next retry. Defaults to 0.
+        max_retry: Deprecated alias for ``attempts``. When provided, emits ``DeprecationWarning``
+            and overrides ``attempts``.
 
     Returns:
         t.Callable[[GenericFunc], GenericFunc]: A decorator for the target function.
     """
-    _check_retry_delay(delay, max_retry)
+    if max_retry is not None:
+        warnings.warn(
+            "'max_retry' is deprecated, use 'attempts' instead",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
+        attempts = max_retry
+
+    _check_retry_delay(delay, attempts)
 
     def decorator(func: GenericFunc) -> GenericFunc:
         @wraps(func)
         def wrapper(*args: t.Any, **kwargs: t.Any) -> t.Any:
-            for attempt in range(max_retry - 1):
+            for attempt in range(attempts - 1):
                 try:
                     ret = func(*args, **kwargs)
                     if isinstance(on_result, list):

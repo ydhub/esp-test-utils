@@ -432,6 +432,10 @@ def fetch_repo(  # pylint: disable=too-many-arguments
     """
     if max_retry < 1:
         raise ValueError(f'max_retry must be >= 1, got {max_retry}')
+    if isinstance(retry_delay, Sequence) and not isinstance(retry_delay, (str, bytes, bytearray)):
+        expected = max_retry - 1
+        if len(retry_delay) != expected:
+            raise ValueError(f'delay sequence length must be max_retry - 1 ({expected}), got {len(retry_delay)}')
     normalized_fallback = _normalize_fallback_refs(fallback_refs)
     normalized_depth = _normalize_depth(depth)
     ref_text = ref or ''
@@ -448,7 +452,7 @@ def fetch_repo(  # pylint: disable=too-many-arguments
         checked_out = _clone_first_available(url, path, (ref_text, *normalized_fallback), normalized_depth)
 
     # Validate retry_delay before check_git_repo(), which may delete path.
-    run_attempts = retry(max_retry=max_retry, on_exception=(TransientFetchError,), delay=retry_delay)(_attempt)
+    run_attempts = retry(attempts=max_retry, on_exception=(TransientFetchError,), delay=retry_delay)(_attempt)
 
     check_git_repo(path)
     if _should_skip(
