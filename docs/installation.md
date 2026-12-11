@@ -29,14 +29,14 @@ pip install "esp-test-utils[idfci]"
 pip install "esp-test-utils[all]"
 
 # Jira attachment upload and download
-pip install "esp-test-utils[jira]"
+pip install "esp-test-utils[release]"
 ```
 
-| Extra    | Adds                                                       |
-| -------- | ---------------------------------------------------------- |
-| `idfci`  | `pyecharts`, `python-gitlab`, `minio`                      |
-| `jira`   | `python-jira` client and `esp-jira-att`                    |
-| `all`    | All optional packages, including Jira, monitor, and scapy  |
+| Extra     | Adds                                                              |
+| --------- | ----------------------------------------------------------------- |
+| `idfci`   | `pyecharts`, `python-gitlab`, `minio`                             |
+| `release` | Jira client, `pyjoulescope_driver`, `pyecharts`                   |
+| `all`     | All optional packages, including Jira, Joulescope, monitor, scapy |
 
 ```{note}
 **Draft Multimeter / GPIB** does not use a pip extra. Install drivers yourself:
@@ -44,7 +44,8 @@ pip install "esp-test-utils[jira]"
 - VISA / Windows: ``pip install pyvisa``
 - Linux native GPIB: system **linux-gpib** package providing ``import Gpib``
 
-See {doc}`guides/multimeter` (GPIB section: {doc}`guides/multimeter_gpib`).
+See {doc}`guides/multimeter` (GPIB: {doc}`guides/multimeter_gpib`,
+Joulescope: {doc}`guides/multimeter_joulescope`).
 ```
 
 ## Development install
