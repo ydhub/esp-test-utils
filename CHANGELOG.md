@@ -1,3 +1,13 @@
+## v0.7.0 (2026-12-11)
+
+
+- feat(config): add EnvConfig fallback across environments (a2f112a)
+- feat: add joulescope and mux_board method (933e89b)
+- feat: add esp-artifact S3 CLI (ce31b49)
+- fix: rename retry max_retry to attempts (8e60c3d)
+- fix: mark known issue cases as ignored in xunit (0376789)
+- feat(shell): return CmdResult from run_command (f933c7d)
+
 ## v0.6.5 (2026-10-23)
 
 
