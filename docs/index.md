@@ -28,6 +28,7 @@ quickstart
 :caption: User guide
 
 guides/dut
+guides/env_config
 guides/data_monitor
 guides/multimeter
 guides/dps

@@ -1,3 +1,4 @@
+from .dict_utils import merge_dict  # noqa: F401
 from .encoding import (
     to_bytes,  # noqa: F401
     to_str,  # noqa: F401
