@@ -63,6 +63,7 @@ Key points:
 
 ## Where to go next
 
+- {doc}`guides/env_config` — load `EnvConfig.yml` and fall back to other envs.
 - {doc}`guides/dut` — the full DUT API, `DutConfig`, ESP helpers
   (`get_chip_info`, `hard_reset`, dual-UART download/log ports), and
   customization.

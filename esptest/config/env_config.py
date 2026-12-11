@@ -2,9 +2,11 @@ import logging
 import os
 import pathlib
 import sys
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 import yaml
+
+from ..common.dict_utils import merge_dict
 
 VAR_NAME_MAPPING = {
     'ap_ssid': ['RUNNER_WIFI_SSID', 'RUNNER_AP_SSID'],
@@ -43,12 +45,17 @@ class EnvConfig:
 
     Support input variables from console if run tests locally other than CI.
 
-    Example usage:
+    Missing values can come from other env sections. Pass ``fallback`` to
+    ``EnvConfig`` and/or set ``fallback`` as the first key of a YAML env section.
+    When both are set they are combined. Priority, highest first:
 
-        ```python
-        env_config = EnvConfig(env_tag='my_env')
-        var1 = env_config.get_variable('var1')
-        ```
+    1. keys in the current env
+    2. constructor ``fallback`` tags, in the listed order
+    3. the YAML ``fallback`` chain
+
+    Nested mappings are merged recursively (later layers fill only missing keys).
+    YAML anchors still apply; ``fallback`` only supplements them.
+    See the environment config guide for examples.
     """
 
     # Set env config file directly
@@ -63,13 +70,19 @@ class EnvConfig:
     # Allow input variables from terminal during local debugging
     ALLOW_INPUT = not os.getenv('CI')
 
-    def __init__(self, env_tag: str = 'default', config_file: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        env_tag: str = 'default',
+        config_file: Optional[str] = None,
+        fallback: Optional[Union[str, Sequence[str]]] = None,
+    ) -> None:
         self.env_tag = env_tag
+        self.fallback = self._normalize_fallback(fallback)
         if config_file:
             self.config_file = config_file
         else:
             self.config_file = self._get_config_file()
-        self.config_data = {}
+        self.config_data: Dict[str, Any] = {}
         if self.config_file:
             if os.path.isfile(self.config_file):
                 with open(self.config_file, 'r', encoding='utf-8') as f:
@@ -77,11 +90,59 @@ class EnvConfig:
                 assert isinstance(raw_data, dict)
                 assert env_tag in raw_data
                 assert isinstance(raw_data[env_tag], dict)
-                self.config_data = raw_data[env_tag]
+                self.config_data = self._resolve_config_data(raw_data, env_tag, self.fallback)
             elif not self.ALLOW_INPUT:
                 raise FileNotFoundError(f'Could not optn config file: {self.config_file}')
             else:
                 pass
+
+    @staticmethod
+    def _normalize_fallback(fallback: Optional[Union[str, Sequence[str]]]) -> List[str]:
+        if fallback is None:
+            return []
+        if isinstance(fallback, str):
+            return [fallback]
+        if isinstance(fallback, Sequence):
+            if not all(isinstance(item, str) for item in fallback):
+                raise TypeError('fallback sequence items must be str')
+            return list(fallback)
+        raise TypeError('fallback must be a str, a sequence of str, or None')
+
+    def _resolve_config_data(
+        self,
+        raw_data: Dict[str, Any],
+        env_tag: str,
+        fallback: List[str],
+    ) -> Dict[str, Any]:
+        layers: List[Dict[str, Any]] = []
+        visited = set()
+
+        def _collect_env(tag: str, extra_fallbacks: Optional[List[str]] = None) -> None:
+            if tag in visited:
+                return
+            visited.add(tag)
+
+            if tag not in raw_data:
+                logging.warning(f'Fallback env tag "{tag}" not found in {self.config_file}')
+                return
+            env_data = raw_data[tag]
+            if not isinstance(env_data, dict):
+                logging.warning(f'Fallback env tag "{tag}" in {self.config_file} is not a dict')
+                return
+
+            layers.append({k: v for k, v in env_data.items() if k != 'fallback'})
+
+            next_tags: List[str] = []
+            if extra_fallbacks:
+                next_tags.extend(extra_fallbacks)
+            if 'fallback' in env_data and env_data['fallback'] is not None:
+                next_tags.extend(self._normalize_fallback(env_data['fallback']))
+
+            for next_tag in next_tags:
+                _collect_env(next_tag)
+
+        _collect_env(env_tag, fallback)
+        return merge_dict(*reversed(layers))
 
     @classmethod
     def _reload(cls) -> None:
