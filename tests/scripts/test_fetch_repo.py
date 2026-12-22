@@ -777,3 +777,225 @@ def test_refetch_interval_uses_stamp_after_cache_clear(tmp_path: Path) -> None:
     fetch_repo_script.clear_fetch_cache()
     with pytest.raises(RunCmdError):
         fetch_repo_script.fetch_repo(remote_url, repo, 'main', depth=1, refetch_interval=3600)
+
+
+def test_cmd_timeout_propagates_to_all_git_commands(tmp_path: Path) -> None:
+    repo = _checkout_with_git_dir(tmp_path)
+    expected_kw = {**_GIT_KW, 'timeout': 12.5}
+
+    def _run(cmd: List[str], **_kwargs: Any) -> CmdResult:
+        if 'ls-remote' in cmd:
+            return CmdResult(cmd, 0, stdout='ref: refs/heads/main\tHEAD\n')
+        return CmdResult(cmd, 0)
+
+    # fmt: off
+    with mock.patch.object(
+        fetch_repo_script, 'run_command', side_effect=_run
+    ) as command_mock:
+    # fmt: on
+        fetch_repo_script.fetch_repo(
+            _URL,
+            repo,
+            fetch_repo_script.DEFAULT_BRANCH,
+            depth=1,
+            cmd_timeout=12.5,
+        )
+
+    assert command_mock.call_count > 0
+    for _args, kwargs in command_mock.call_args_list:
+        assert kwargs == expected_kw
+
+
+@pytest.mark.parametrize('bad_timeout', [0, -1, -0.5, True, False])
+def test_cmd_timeout_rejects_non_positive_and_keeps_dir(bad_timeout: Any, tmp_path: Path) -> None:
+    repo = tmp_path / 'not-a-repo'
+    repo.mkdir()
+    marker = repo / 'keep.txt'
+    marker.write_text('keep')
+
+    with pytest.raises(ValueError, match='cmd_timeout'):
+        fetch_repo_script.fetch_repo(_URL, str(repo), 'main', cmd_timeout=bad_timeout)
+
+    assert marker.is_file()
+
+    with pytest.raises(ValueError, match='cmd_timeout'):
+        fetch_repo_script.clone_or_fetch(_URL, str(repo), 'main', 1, cmd_timeout=bad_timeout)
+
+
+def test_cmd_timeout_retries_and_raises_run_cmd_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    recorded: List[float] = []
+    monkeypatch.setattr(decorators, 'time', _RetryClock(recorded.append))
+    repo = _checkout_with_git_dir(tmp_path)
+    state = {'n': 0}
+
+    def _run(cmd: List[str], **_kwargs: Any) -> CmdResult:
+        if 'fetch' in cmd:
+            state['n'] += 1
+            return CmdResult(cmd, -1, timed_out=True)
+        return CmdResult(cmd, 0)
+
+    # fmt: off
+    with mock.patch.object(fetch_repo_script, 'check_git_repo'), mock.patch.object(
+        fetch_repo_script.os.path, 'isdir', return_value=True
+    ), mock.patch.object(fetch_repo_script, 'run_command', side_effect=_run), pytest.raises(
+        RunCmdError
+    ) as exc_info:
+    # fmt: on
+        fetch_repo_script.fetch_repo(_URL, repo, 'main', max_retry=3, retry_delay=[0.5, 1.0], cmd_timeout=5.0)
+
+    assert state['n'] == 3
+    assert recorded == [0.5, 1.0]
+    assert exc_info.value.retcode == -1
+    assert 'timed out' in str(exc_info.value).lower()
+
+
+def test_cmd_timeout_succeeds_after_retry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(decorators, 'time', _RetryClock(lambda _seconds: None))
+    repo = _checkout_with_git_dir(tmp_path)
+    state = {'n': 0}
+
+    def _run(cmd: List[str], **_kwargs: Any) -> CmdResult:
+        if 'fetch' in cmd:
+            state['n'] += 1
+            if state['n'] == 1:
+                raise subprocess.TimeoutExpired(cmd, timeout=2.0)
+        return CmdResult(cmd, 0)
+
+    # fmt: off
+    with mock.patch.object(fetch_repo_script, 'check_git_repo'), mock.patch.object(
+        fetch_repo_script.os.path, 'isdir', return_value=True
+    ), mock.patch.object(fetch_repo_script, 'run_command', side_effect=_run):
+    # fmt: on
+        fetch_repo_script.fetch_repo(_URL, repo, 'main', max_retry=2, retry_delay=0, cmd_timeout=2.0)
+
+    assert state['n'] == 2
+
+
+def test_clone_or_fetch_timeout_raises_transient_with_run_cmd_error_cause(tmp_path: Path) -> None:
+    repo = _checkout_with_git_dir(tmp_path)
+
+    def _run(cmd: List[str], **_kwargs: Any) -> CmdResult:
+        if 'fetch' in cmd:
+            return CmdResult(cmd, -1, timed_out=True)
+        return CmdResult(cmd, 0)
+
+    # fmt: off
+    with mock.patch.object(fetch_repo_script, 'run_command', side_effect=_run), pytest.raises(
+        fetch_repo_script.TransientFetchError
+    ) as exc_info:
+    # fmt: on
+        fetch_repo_script.clone_or_fetch(_URL, repo, 'main', 1, cmd_timeout=3.0)
+
+    assert isinstance(exc_info.value.__cause__, RunCmdError)
+    assert exc_info.value.__cause__.retcode == -1
+
+
+def test_check_git_repo_removes_stale_index_lock(tmp_path: Path) -> None:
+    repo_path = tmp_path / 'locked'
+    subprocess.check_call(['git', 'init', '-b', 'main', str(repo_path)])
+    (repo_path / '.git' / 'index.lock').write_text('', encoding='utf-8')
+
+    fetch_repo_script.check_git_repo(str(repo_path))
+
+    assert not repo_path.exists()
+
+
+def test_check_git_repo_timeout_keeps_checkout(tmp_path: Path) -> None:
+    repo_path = tmp_path / 'slow'
+    subprocess.check_call(['git', 'init', '-b', 'main', str(repo_path)])
+
+    def _run(cmd: List[str], **_kwargs: Any) -> CmdResult:
+        return CmdResult(cmd, -1, timed_out=True)
+
+    with mock.patch.object(fetch_repo_script, 'run_command', side_effect=_run):
+        with pytest.raises(fetch_repo_script.TransientFetchError):
+            fetch_repo_script.check_git_repo(str(repo_path), cmd_timeout=1.0)
+
+    assert (repo_path / '.git').is_dir()
+
+
+def test_health_check_timeout_does_not_skip_fetch_once(tmp_path: Path) -> None:
+    repo = _checkout_with_git_dir(tmp_path, 'health-timeout')
+    fetch_repo_script._LAST_FETCH[os.path.abspath(repo)] = fetch_repo_script._LastFetch(  # pylint: disable=protected-access
+        _URL, 'main', 'main', 0, time.time()
+    )
+    checks = {'n': 0}
+
+    def _run(cmd: List[str], **_kwargs: Any) -> CmdResult:
+        if 'rev-parse' in cmd and '--git-dir' in cmd:
+            checks['n'] += 1
+            if checks['n'] == 1:
+                return CmdResult(cmd, -1, timed_out=True)
+        return CmdResult(cmd, 0)
+
+    with mock.patch.object(fetch_repo_script, 'run_command', side_effect=_run) as command_mock:
+        fetch_repo_script.fetch_repo(_URL, repo, 'main', fetch_once=True, cmd_timeout=1.0)
+
+    assert checks['n'] >= 2
+    assert any('fetch' in args[0] for args, _kwargs in command_mock.call_args_list)
+
+
+def test_main_forwards_cmd_timeout() -> None:
+    args = fetch_repo_cli.argparse.Namespace(
+        url=_URL,
+        path='/tmp/repo',
+        ref='main',
+        depth=0,
+        cmd_timeout=9.0,
+    )
+    # fmt: off
+    with mock.patch.object(fetch_repo_cli, 'parse_args', return_value=args), mock.patch.object(
+        fetch_repo_cli, 'fetch_repo'
+    ) as fetch_repo_mock, mock.patch.object(fetch_repo_cli.logging, 'basicConfig'):
+    # fmt: on
+        fetch_repo_cli.main()
+
+    fetch_repo_mock.assert_called_once_with(_URL, '/tmp/repo', 'main', depth=0, cmd_timeout=9.0)
+
+
+def test_timeout_invalidates_stamp_so_next_call_refetches(tmp_path: Path) -> None:
+    remote_url, main_sha, _feature_sha = _init_remote_with_main_and_feature(tmp_path)
+    repo_path = tmp_path / 'repo'
+    repo = str(repo_path)
+
+    # Initial successful fetch writes stamp and in-process cache.
+    fetch_repo_script.fetch_repo(remote_url, repo, 'main', depth=1, refetch_interval=3600)
+    assert (repo_path / '.git' / 'esptest_fetch_stamp.json').is_file()
+
+    # Force a refetch (refetch_interval=None) that times out mid-checkout.
+    real_run_command = fetch_repo_script.run_command
+
+    def _timeout_on_checkout(cmd: List[str], **kwargs: Any) -> CmdResult:
+        if 'checkout' in cmd:
+            return CmdResult(cmd, -1, timed_out=True)
+        return real_run_command(cmd, **kwargs)
+
+    with mock.patch.object(fetch_repo_script, 'run_command', side_effect=_timeout_on_checkout):
+        with pytest.raises(RunCmdError) as exc_info:
+            fetch_repo_script.fetch_repo(remote_url, repo, 'main', depth=1, cmd_timeout=5.0)
+    assert exc_info.value.retcode == -1
+    assert not (repo_path / '.git' / 'esptest_fetch_stamp.json').exists()
+
+    # Next call with fetch_once=True and refetch_interval=3600 must NOT skip.
+    with mock.patch.object(fetch_repo_script, 'run_command', wraps=real_run_command) as wrapped:
+        fetch_repo_script.fetch_repo(
+            remote_url,
+            repo,
+            'main',
+            depth=1,
+            fetch_once=True,
+            refetch_interval=3600,
+            cmd_timeout=30.0,
+        )
+    assert wrapped.call_count > 0
+    assert _git_output(repo, 'rev-parse', 'HEAD') == main_sha
+
+
+def test_parse_args_supports_cmd_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        ['prog', '--url', _URL, '--path', '/tmp/repo', '--ref', 'main', '--cmd-timeout', '45.5'],
+    )
+    args = fetch_repo_cli.parse_args()
+    assert args.cmd_timeout == 45.5

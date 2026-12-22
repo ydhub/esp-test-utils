@@ -16,7 +16,7 @@ lab automation. Run any of them with `-h`/`--help` for the full option list.
 | `esp-uhubctl`    | Control and inspect USB hubs via `uhubctl`/sysfs (Linux).          |
 | `esp-tempbox`    | Control a U680 temperature box over Modbus.                        |
 | `esp-dps`        | Control a DPS3005/DPS5005 programmable power supply.               |
-| `esp-fetch-repo` | Fetch/clone a git repository to a local path.                      |
+| `esp-fetch-repo` | Fetch/clone a git repository, with an optional git command timeout. |
 | `esp-pipcheck`   | Check installed packages against a requirements file.              |
 | `esp-jira-att`   | List, upload, and download Jira issue attachments (Jira extra).    |
 | `esp-artifact`   | Upload and download CI xUnit reports and build summaries.          |
@@ -138,7 +138,33 @@ Python API.
 
 ```bash
 esp-fetch-repo --url <git-url> --path ./repo --ref origin/master --depth 1
+esp-fetch-repo --url <git-url> --path ./repo --ref main --cmd-timeout 120
 ```
+
+`--depth 0` keeps full history. `--cmd-timeout` sets the git command timeout in
+seconds. Each `git` invocation (`clone`, `fetch`, `checkout`, `reset`,
+`clean`, `rev-parse`, `ls-remote`) gets that limit. Omit it to wait without a
+limit.
+
+The same limit is `cmd_timeout` on
+{func}`esptest.tools.fetch_repo.fetch_repo` and
+{func}`esptest.tools.fetch_repo.clone_or_fetch`. `None` means no limit. A
+non-positive value raises `ValueError`.
+
+A timeout kills that git process and is reported as
+{class}`~esptest.common.shell.RunCmdError` with `retcode == -1`. It is treated
+as a transient failure, so `max_retry` and `retry_delay` apply. After the
+retries are used up, `fetch_repo` raises that `RunCmdError`. `clone_or_fetch`
+raises `TransientFetchError` instead, with the `RunCmdError` as its cause.
+
+A timed-out checkout can leave the working tree half updated. The next
+`fetch_repo` call does not trust the previous success: it drops the in-process
+record and `.git/esptest_fetch_stamp.json` before contacting the remote, so
+`fetch_once` and `refetch_interval` do not skip the retry. `check_git_repo`
+deletes the path when `.git` is missing, `.git/index.lock` is left behind, or
+`git rev-parse --git-dir` exits non-zero. A timeout on that check keeps the
+directory and fetches again instead of skipping. A later fetch with a ref then
+runs `checkout -f -B`, `reset --hard`, and `clean -ffdx`.
 
 ## `esp-pipcheck`
 

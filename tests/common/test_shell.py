@@ -147,6 +147,12 @@ def test_run_command_timeout_without_check_returns_result() -> None:
     assert time.monotonic() - started < 5
     assert result.returncode == -1
     assert result.ok is False
+    assert result.timed_out is True
+
+
+def test_cmd_result_timed_out_defaults_false() -> None:
+    result = run_command([sys.executable, '-c', 'import sys; sys.exit(0)'])
+    assert result.timed_out is False
 
 
 def test_run_cmd_captures_text_and_raises() -> None:

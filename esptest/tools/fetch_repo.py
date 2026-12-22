@@ -3,10 +3,10 @@
 Successful fetches can be skipped for the rest of the process (``fetch_once``)
 or for a time window (``refetch_interval``). Each checkout path remembers only
 its latest success, so fetching ref A, then B, then A again contacts the remote
-every time. Connection failures are retried with ``max_retry`` and
-``retry_delay``. A missing ref falls back only when ``fallback_refs`` is set.
-The last success time is stored in ``.git/esptest_fetch_stamp.json`` so a later
-process can honor the interval.
+every time. Connection failures and git command timeouts (``cmd_timeout``) are
+retried with ``max_retry`` and ``retry_delay``. A missing ref falls back only
+when ``fallback_refs`` is set. The last success time is stored in
+``.git/esptest_fetch_stamp.json`` so a later process can honor the interval.
 
 This module does not protect concurrent use. Do not call it from multiple
 threads at once: the in-process cache and the git checkout are not locked.
@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Dict, List, NamedTuple, NoReturn, Optional, Sequence, Set, Tuple, Union
@@ -33,9 +34,22 @@ DEFAULT_BRANCH = 'default'
 _STAMP_NAME = 'esptest_fetch_stamp.json'
 
 
-def _git(cmd: List[str]) -> CmdResult:
-    """Run git and capture its text. A non-zero exit stays on the result."""
-    return run_command(cmd, check=False, capture_output=True, text=True, errors='ignore')
+def _validate_cmd_timeout(cmd_timeout: Optional[float]) -> Optional[float]:
+    if cmd_timeout is None:
+        return None
+    if isinstance(cmd_timeout, bool) or cmd_timeout <= 0:
+        raise ValueError(f'cmd_timeout must be > 0, got {cmd_timeout}')
+    return cmd_timeout
+
+
+def _git(cmd: List[str], timeout: Optional[float] = None) -> CmdResult:
+    """Run git and capture its text. A non-zero exit or timeout stays on the result."""
+    try:
+        if timeout is None:
+            return run_command(cmd, check=False, capture_output=True, text=True, errors='ignore')
+        return run_command(cmd, check=False, capture_output=True, text=True, errors='ignore', timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        return CmdResult(cmd, -1, stdout=exc.stdout, stderr=exc.stderr, timed_out=True)
 
 
 class _LastFetch(NamedTuple):
@@ -108,27 +122,39 @@ def _is_missing_ref(exc: RunCmdError) -> bool:
     return "couldn't find remote ref" in text or 'could not find remote ref' in text or 'not our ref' in text
 
 
-def _raise_git_failure(result: CmdResult) -> NoReturn:
+def _raise_git_failure(result: CmdResult, timeout: Optional[float] = None) -> NoReturn:
+    output = result.output
+    if result.timed_out:
+        timeout_msg = f'Command timed out after {timeout}s' if timeout is not None else 'Command timed out'
+        output = f'{timeout_msg}\n{output}' if output else timeout_msg
     exc = RunCmdError(
         str(result.cmd),
-        result.output,
+        output,
         retcode=result.returncode,
         stdout=result.stdout,
         stderr=result.stderr,
     )
-    if _is_transient_git_error(exc):
+    if result.timed_out or _is_transient_git_error(exc):
         detail = _error_text(exc).strip() or str(exc)
         raise TransientFetchError(detail) from exc
     raise exc
 
 
-def _run_git(cmd: List[str]) -> None:
-    result = _git(cmd)
+def _run_git(cmd: List[str], timeout: Optional[float] = None) -> None:
+    result = _git(cmd, timeout=timeout)
     if not result.ok:
-        _raise_git_failure(result)
+        _raise_git_failure(result, timeout=timeout)
 
 
-def check_git_repo(repo_path: str) -> None:
+def check_git_repo(repo_path: str, *, cmd_timeout: Optional[float] = None) -> None:
+    """Remove ``repo_path`` if it is not a valid git checkout.
+
+    A directory without ``.git``, with a stale ``.git/index.lock`` left behind
+    by a killed git process, or where ``git rev-parse --git-dir`` exits non-zero
+    is deleted so the next clone/fetch starts clean. A timeout is not deletion:
+    it raises :class:`TransientFetchError` and leaves the checkout in place.
+    """
+    _validate_cmd_timeout(cmd_timeout)
     if not os.path.isdir(repo_path):
         return
 
@@ -138,7 +164,15 @@ def check_git_repo(repo_path: str) -> None:
         shutil.rmtree(repo_path)
         return
 
-    result = _git(['git', '-C', repo_path, 'rev-parse', '--git-dir'])
+    index_lock = os.path.join(git_dir, 'index.lock')
+    if os.path.exists(index_lock):
+        logging.error(f'Git repo {repo_path} has stale index.lock, removing...')
+        shutil.rmtree(repo_path)
+        return
+
+    result = _git(['git', '-C', repo_path, 'rev-parse', '--git-dir'], timeout=cmd_timeout)
+    if result.timed_out:
+        _raise_git_failure(result, timeout=cmd_timeout)
     if not result.ok:
         logging.error(f'Git repo {repo_path} corrupted, removing...')
         shutil.rmtree(repo_path)
@@ -199,26 +233,36 @@ def _read_last_fetch(path: str, url: str, ref: str, depth: int) -> Optional[_Las
     return _LastFetch(url, ref_text, resolved_ref, depth, fetched_at)
 
 
-def _workspace_has_resolved_ref(path: str, resolved_ref: str) -> bool:
+def _workspace_has_resolved_ref(
+    path: str,
+    resolved_ref: str,
+    *,
+    cmd_timeout: Optional[float] = None,
+) -> bool:
     """Return whether ``path`` is still checked out at ``resolved_ref``."""
-    abbrev = _git(['git', '-C', path, 'rev-parse', '--abbrev-ref', 'HEAD'])
+    abbrev = _git(['git', '-C', path, 'rev-parse', '--abbrev-ref', 'HEAD'], timeout=cmd_timeout)
     if not abbrev.ok:
         return False
     if abbrev.output.strip() == resolved_ref:
         return True
-    head = _git(['git', '-C', path, 'rev-parse', 'HEAD'])
+    head = _git(['git', '-C', path, 'rev-parse', 'HEAD'], timeout=cmd_timeout)
     if not head.ok:
         return False
     return head.output.strip() == resolved_ref
 
 
-def _record_still_checked_out(path: str, record: _LastFetch) -> bool:
+def _record_still_checked_out(
+    path: str,
+    record: _LastFetch,
+    *,
+    cmd_timeout: Optional[float] = None,
+) -> bool:
     if record.resolved_ref == record.ref:
         return True
-    return _workspace_has_resolved_ref(path, record.resolved_ref)
+    return _workspace_has_resolved_ref(path, record.resolved_ref, cmd_timeout=cmd_timeout)
 
 
-def _should_skip(
+def _should_skip(  # pylint: disable=too-many-arguments
     path: str,
     url: str,
     ref: str,
@@ -226,6 +270,7 @@ def _should_skip(
     *,
     fetch_once: bool,
     refetch_interval: Optional[float],
+    cmd_timeout: Optional[float] = None,
 ) -> bool:
     if not os.path.isdir(path):
         return False
@@ -236,7 +281,7 @@ def _should_skip(
     # back to an older stamp for the requested ref.
     if record is not None and not matches:
         return False
-    if matches and record is not None and not _record_still_checked_out(path, record):
+    if matches and record is not None and not _record_still_checked_out(path, record, cmd_timeout=cmd_timeout):
         return False
     if matches and fetch_once:
         logging.info(f'Skip fetch for {path}: already fetched once in this process')
@@ -247,7 +292,7 @@ def _should_skip(
             fetched_at = record.fetched_at
         else:
             stamped = _read_last_fetch(path, url, ref, depth)
-            if stamped is None or not _record_still_checked_out(path, stamped):
+            if stamped is None or not _record_still_checked_out(path, stamped, cmd_timeout=cmd_timeout):
                 fetched_at = None
             else:
                 fetched_at = stamped.fetched_at
@@ -256,6 +301,15 @@ def _should_skip(
             logging.info(f'Skip fetch for {path}: last success was {age:.0f}s ago, interval is {refetch_interval:.0f}s')
             return True
     return False
+
+
+def _invalidate_fetch_record(path: str) -> None:
+    """Clear in-process and on-disk fetch markers before modifying ``path``."""
+    _LAST_FETCH.pop(os.path.abspath(path), None)
+    try:
+        _stamp_path(path).unlink()
+    except OSError:
+        pass
 
 
 def _mark_fetched(path: str, url: str, ref: str, resolved_ref: str, depth: int) -> None:
@@ -278,11 +332,11 @@ def _normalize_fallback_refs(fallback_refs: Sequence[str]) -> Tuple[str, ...]:
     return tuple(refs)
 
 
-def _remote_default_branch(url: str) -> str:
+def _remote_default_branch(url: str, *, cmd_timeout: Optional[float] = None) -> str:
     """Return the remote HEAD branch name, such as ``main`` or ``master``."""
-    result = _git(['git', 'ls-remote', '--symref', url, 'HEAD'])
+    result = _git(['git', 'ls-remote', '--symref', url, 'HEAD'], timeout=cmd_timeout)
     if not result.ok:
-        _raise_git_failure(result)
+        _raise_git_failure(result, timeout=cmd_timeout)
     for line in result.output.splitlines():
         if not line.startswith('ref:'):
             continue
@@ -293,15 +347,28 @@ def _remote_default_branch(url: str) -> str:
     raise RuntimeError(f'Cannot resolve default branch for {url}')
 
 
-def _resolve_ref(url: str, ref: str, resolved_default: List[str]) -> str:
+def _resolve_ref(
+    url: str,
+    ref: str,
+    resolved_default: List[str],
+    *,
+    cmd_timeout: Optional[float] = None,
+) -> str:
     if ref != DEFAULT_BRANCH:
         return ref
     if not resolved_default:
-        resolved_default.append(_remote_default_branch(url))
+        resolved_default.append(_remote_default_branch(url, cmd_timeout=cmd_timeout))
     return resolved_default[0]
 
 
-def _clone_first_available(url: str, path: str, refs: Sequence[str], depth: int) -> str:
+def _clone_first_available(
+    url: str,
+    path: str,
+    refs: Sequence[str],
+    depth: int,
+    *,
+    cmd_timeout: Optional[float] = None,
+) -> str:
     """Fetch the first ref that exists and return that ref.
 
     ``default`` is the remote HEAD branch. The returned name is the ref that was
@@ -311,14 +378,14 @@ def _clone_first_available(url: str, path: str, refs: Sequence[str], depth: int)
     seen: Set[str] = set()
     resolved_default: List[str] = []
     for ref in refs:
-        resolved = _resolve_ref(url, ref, resolved_default)
+        resolved = _resolve_ref(url, ref, resolved_default, cmd_timeout=cmd_timeout)
         if resolved in seen:
             continue
         seen.add(resolved)
         if last_missing is not None:
             logging.warning(f'Ref not found in {url}, trying {resolved}')
         try:
-            clone_or_fetch(url, path, resolved, depth)
+            clone_or_fetch(url, path, resolved, depth, cmd_timeout=cmd_timeout)
             return resolved
         except RunCmdError as exc:
             if not _is_missing_ref(exc):
@@ -330,11 +397,20 @@ def _clone_first_available(url: str, path: str, refs: Sequence[str], depth: int)
     raise last_missing
 
 
-def clone_or_fetch(url: str, path: str, ref: str, depth: int) -> bool:
+def clone_or_fetch(
+    url: str,
+    path: str,
+    ref: str,
+    depth: int,
+    *,
+    cmd_timeout: Optional[float] = None,
+) -> bool:
     """Clone or fetch ``ref`` into ``path``.
 
     Unlike :func:`fetch_repo`, this does not check the checkout, skip a recent
-    fetch, or retry. A connection error still raises :class:`TransientFetchError`.
+    fetch, or retry. A connection error or command timeout raises
+    :class:`TransientFetchError` with a :class:`~esptest.common.shell.RunCmdError`
+    as ``__cause__`` (``retcode == -1`` on timeout).
 
     Args:
         url: Git remote URL.
@@ -342,11 +418,14 @@ def clone_or_fetch(url: str, path: str, ref: str, depth: int) -> bool:
         ref: Branch, tag, or commit. Empty clones the default branch, or skips
             the fetch when ``path`` already exists.
         depth: Shallow depth. ``0`` keeps full history.
+        cmd_timeout: Timeout in seconds forwarded to each internal ``git`` command.
+            ``None`` waits without a limit. Must be > 0.
 
     Returns:
         False when ``path`` already exists and ``ref`` is empty. True after a
         clone or fetch.
     """
+    _validate_cmd_timeout(cmd_timeout)
     # ref not set, clone default branch
     if not ref:
         if os.path.isdir(path):
@@ -357,25 +436,25 @@ def clone_or_fetch(url: str, path: str, ref: str, depth: int) -> bool:
         clone_args = ['git', 'clone', url, path]
         if depth:
             clone_args.extend(['--depth', str(depth)])
-        _run_git(clone_args)
+        _run_git(clone_args, timeout=cmd_timeout)
         return True
 
     # fetch specific ref
     if not os.path.isdir(path):
         os.makedirs(path, exist_ok=True)
-        _run_git(['git', '-C', path, 'init'])
+        _run_git(['git', '-C', path, 'init'], timeout=cmd_timeout)
 
     # path is a git repository, configure remote origin url and fetch
     # ref may be a branch, tag or commit hash.
     # always checkout to new branch with FETCH_HEAD
-    _run_git(['git', '-C', path, 'config', 'remote.origin.url', url])
+    _run_git(['git', '-C', path, 'config', 'remote.origin.url', url], timeout=cmd_timeout)
     fetch_args = ['git', '-C', path, 'fetch', 'origin', ref]
     if depth:
         fetch_args.extend(['--depth', str(depth)])
-    _run_git(fetch_args)
-    _run_git(['git', '-C', path, 'checkout', '-f', '-B', ref, 'FETCH_HEAD'])
-    _run_git(['git', '-C', path, 'reset', '--hard'])
-    _run_git(['git', '-C', path, 'clean', '-ffdx'])
+    _run_git(fetch_args, timeout=cmd_timeout)
+    _run_git(['git', '-C', path, 'checkout', '-f', '-B', ref, 'FETCH_HEAD'], timeout=cmd_timeout)
+    _run_git(['git', '-C', path, 'reset', '--hard'], timeout=cmd_timeout)
+    _run_git(['git', '-C', path, 'clean', '-ffdx'], timeout=cmd_timeout)
     return True
 
 
@@ -390,6 +469,7 @@ def fetch_repo(  # pylint: disable=too-many-arguments
     max_retry: int = 1,
     retry_delay: Union[float, Sequence[float]] = 0,
     fallback_refs: Sequence[str] = (),
+    cmd_timeout: Optional[float] = None,
 ) -> None:
     """Clone or fetch ``url`` into ``path`` and check out ``ref``.
 
@@ -406,6 +486,24 @@ def fetch_repo(  # pylint: disable=too-many-arguments
       the interval. The stamp in ``.git/esptest_fetch_stamp.json`` also stores
       only the latest success, for a later process.
 
+    Timeout & partial-update recovery:
+
+    - When ``cmd_timeout`` elapses, the hung ``git`` subprocess is killed and
+      the failure is normalized to :class:`~esptest.common.shell.RunCmdError`
+      (with ``retcode == -1``). Timeouts are treated as transient errors
+      (:class:`TransientFetchError`) and participate in ``max_retry`` /
+      ``retry_delay``; once retries are exhausted, ``fetch_repo`` re-raises
+      that :class:`~esptest.common.shell.RunCmdError`.
+    - Before modifying ``path``, both the in-process fetch cache and
+      ``.git/esptest_fetch_stamp.json`` are cleared so an interrupted or
+      timed-out run is never skipped by a subsequent ``fetch_once`` /
+      ``refetch_interval`` call. :func:`check_git_repo` deletes a checkout with
+      no ``.git``, a stale ``.git/index.lock``, or a non-zero
+      ``git rev-parse --git-dir``. A timeout there leaves the directory and
+      forces this call to fetch instead of skipping. A later fetch with a
+      non-empty ``ref`` resets the working tree via ``checkout -f -B``,
+      ``reset --hard``, and ``clean -ffdx``.
+
     Not thread-safe. Overlapping calls are not serialized.
 
     Args:
@@ -421,14 +519,17 @@ def fetch_repo(  # pylint: disable=too-many-arguments
         refetch_interval: Skip when that latest success is within this many seconds. ``None`` or
             a non-positive value disables the limit. A different ref or depth replaces the
             remembered fetch. A new process uses ``.git/esptest_fetch_stamp.json``.
-        max_retry: Total attempts when git fails with a connection error. Other failures,
-            such as a missing ref, are not retried.
+        max_retry: Total attempts when git fails with a connection error or command timeout.
+            Other failures, such as a missing ref, are not retried.
         retry_delay: Seconds to wait between those attempts. A sequence must have ``max_retry - 1``
             values, one per retry. See :func:`esptest.common.decorators.retry`.
         fallback_refs: Refs to try, in order, when ``ref`` is missing. Empty by default,
             so a missing ref is an error. :data:`DEFAULT_BRANCH` (``default``) means the
-            remote HEAD branch, not a branch named ``default``. Connection errors are
-            still retried and are not treated as a missing ref.
+            remote HEAD branch, not a branch named ``default``. Connection errors and timeouts
+            are still retried and are not treated as a missing ref.
+        cmd_timeout: Timeout in seconds applied to every internal ``git`` command
+            (including ``check_git_repo``, ``ls-remote``, ``clone``, ``fetch``, ``checkout``,
+            ``reset``, ``clean``, and ``rev-parse``). ``None`` disables the timeout. Must be > 0.
     """
     if max_retry < 1:
         raise ValueError(f'max_retry must be >= 1, got {max_retry}')
@@ -436,6 +537,7 @@ def fetch_repo(  # pylint: disable=too-many-arguments
         expected = max_retry - 1
         if len(retry_delay) != expected:
             raise ValueError(f'delay sequence length must be max_retry - 1 ({expected}), got {len(retry_delay)}')
+    _validate_cmd_timeout(cmd_timeout)
     normalized_fallback = _normalize_fallback_refs(fallback_refs)
     normalized_depth = _normalize_depth(depth)
     ref_text = ref or ''
@@ -444,27 +546,39 @@ def fetch_repo(  # pylint: disable=too-many-arguments
 
     def _attempt() -> None:
         nonlocal checked_out
-        check_git_repo(path)
+        check_git_repo(path, cmd_timeout=cmd_timeout)
         if not ref_text:
-            if clone_or_fetch(url, path, ref_text, normalized_depth):
+            if clone_or_fetch(url, path, ref_text, normalized_depth, cmd_timeout=cmd_timeout):
                 checked_out = ''
             return
-        checked_out = _clone_first_available(url, path, (ref_text, *normalized_fallback), normalized_depth)
+        checked_out = _clone_first_available(
+            url,
+            path,
+            (ref_text, *normalized_fallback),
+            normalized_depth,
+            cmd_timeout=cmd_timeout,
+        )
 
     # Validate retry_delay before check_git_repo(), which may delete path.
     run_attempts = retry(attempts=max_retry, on_exception=(TransientFetchError,), delay=retry_delay)(_attempt)
 
-    check_git_repo(path)
-    if _should_skip(
-        path,
-        url,
-        ref_text,
-        normalized_depth,
-        fetch_once=fetch_once,
-        refetch_interval=refetch_interval,
-    ):
-        return
+    try:
+        check_git_repo(path, cmd_timeout=cmd_timeout)
+    except TransientFetchError:
+        logging.warning(f'Git repo {path} health check timed out, fetching again')
+    else:
+        if _should_skip(
+            path,
+            url,
+            ref_text,
+            normalized_depth,
+            fetch_once=fetch_once,
+            refetch_interval=refetch_interval,
+            cmd_timeout=cmd_timeout,
+        ):
+            return
 
+    _invalidate_fetch_record(path)
     try:
         run_attempts()
     except TransientFetchError as exc:

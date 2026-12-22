@@ -56,17 +56,21 @@ class CmdResult(_CompletedProcess):
     of ``args``. ``stdout`` and ``stderr`` are ``str`` when ``text=True`` and
     ``bytes`` otherwise. Either is ``None`` when that stream was not captured.
     ``output`` concatenates the captured streams as ``str``. Use ``ok`` or
-    ``returncode`` for status.
+    ``returncode`` for status. ``timed_out`` is true when the command was killed
+    because ``timeout`` elapsed; ``returncode`` is then ``-1``.
     """
 
-    def __init__(  # pylint: disable=useless-parent-delegation
+    def __init__(
         self,
         args: t.Union[str, t.List[str]] = '',
         returncode: int = 0,
         stdout: t.Optional[t.Union[str, bytes]] = None,
         stderr: t.Optional[t.Union[str, bytes]] = None,
+        *,
+        timed_out: bool = False,
     ) -> None:
         super().__init__(args, returncode, stdout, stderr)
+        self.timed_out = timed_out
 
     @property
     def cmd(self) -> t.Union[str, t.List[str], None]:
@@ -197,7 +201,7 @@ def run_command(
     try:
         completed = subprocess.run(cmd, timeout=timeout, check=False, shell=use_shell, **kwargs)
     except subprocess.TimeoutExpired as exc:
-        result = CmdResult(cmd, -1, stdout=exc.stdout, stderr=exc.stderr)
+        result = CmdResult(cmd, -1, stdout=exc.stdout, stderr=exc.stderr, timed_out=True)
         _record_result(
             False,
             result.output,
